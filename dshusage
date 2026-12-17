@@ -45,7 +45,7 @@ Options:
 Environment:
   DSH_HOME                  DSH home directory (default: ~/.dsh)
   DSHUSAGE_PRICING_FILE     Use a local LiteLLM pricing JSON instead of network/cache
-  International TokenHub provider: tencent-tokenhub-intl (USD tariff)
+  International TokenHub 1214: tencent-tokenhub or tencent-tokenhub-intl (USD tariff)
 TXT
 }
 
@@ -435,8 +435,9 @@ function resolvePrice(pricingMap, sample) {
   const billingTime = Number.isFinite(sample.pricingTime) ? sample.pricingTime : sample.time;
 
   const model = String(sample.model || '').toLowerCase();
-  // Explicit international provider only; never silently reinterpret domestic bills.
-  if (providerKind === 'tencent-tokenhub-intl') {
+  // Legacy provider name is used for international 1214 in existing sessions.
+  const legacyIntl1214 = providerKind === 'tencent-tokenhub' && model === 'deepseek-v4.1-flash-1214';
+  if (providerKind === 'tencent-tokenhub-intl' || legacyIntl1214) {
     const fixed = model === 'deepseek-v4.1-flash-1214';
     const alias = model === 'deepseek/deepseek-flash';
     // Conservative cutoff: current tariff confirmed in the conversation on Dec 17.
