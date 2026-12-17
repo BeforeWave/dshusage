@@ -217,10 +217,21 @@ if (mode === 'date' && !/^\d{4}-\d{2}-\d{2}$/.test(targetDate)) {
 }
 
 function findSessionFiles(dir, out = []) {
+  const candidates = [];
   for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
     const p = path.join(dir, ent.name);
     if (ent.isDirectory()) findSessionFiles(p, out);
-    else if (ent.isFile() && (ent.name === 'session.jsonl' || ent.name === 'session.jsonl.zstd')) out.push(p);
+    else if (ent.isFile()) {
+      const m = /^session(?:\.v([1-9]\d*))?\.jsonl(\.zstd)?$/.exec(ent.name);
+      if (m) candidates.push({ p, version: Number(m[1] || 0), compressed: !!m[2] });
+    }
+  }
+  candidates.sort((a,b) => b.version - a.version || Number(b.compressed) - Number(a.compressed));
+  if (candidates.length) {
+    const best = candidates[0];
+    if (best.version > 4) console.error(`warning: unverified session format v${best.version}: ${best.p}`);
+    if (candidates[1]?.version === best.version) console.error(`warning: duplicate session generation; using ${best.p}`);
+    out.push(best.p);
   }
   return out;
 }
@@ -487,32 +498,41 @@ function sampleCost(sample, price) {
   for (const file of findSessionFiles(root)) {
     let rows;
     try { rows = readLines(file).map(JSON.parse); }
-    catch (e) { filesSkipped++; if (!jsonOutput) console.error(`warning: skip ${file}: ${e.message}`); continue; }
+    catch (e) { filesSkipped++; console.error(`warning: skip ${file}: ${e.message}`); continue; }
     if (!rows.length) continue;
     filesRead++;
 
     const header = rows[0]?.type === 'session' ? rows[0] : null;
     const sessionId = header?.id || file;
     const seedLength = Number.isSafeInteger(header?.seedLength) ? header.seedLength : 0;
+    const seedEnd = header?.isSeeded ? rows.findLastIndex(e => e?.type === 'session/end-seed') : -1;
+    if (header?.isSeeded && seedEnd < 0) {
+      console.error(`warning: seeded session missing end-seed marker: ${file}`);
+    }
     let currentStep = null;
     const routes = new Map();
+    let lastRoute = null;
 
     for (let i = 1; i < rows.length; i++) {
       const e = rows[i];
       if (!e || typeof e !== 'object') continue;
-      if (Number.isSafeInteger(e.seq) && e.seq < seedLength) continue;
+      if (i <= seedEnd || (Number.isSafeInteger(e.seq) && e.seq < seedLength)) continue;
 
       if (e.type === 'step/start') {
         currentStep = `${e.data?.turn}:${e.data?.step}`;
+        if (lastRoute) routes.set(currentStep, { ...lastRoute, requestTime: normalizeTimestamp(e.time) });
         continue;
       }
       if (e.type === 'step/end') {
         currentStep = null;
         continue;
       }
-      if (e.type === 'request/header' && currentStep) {
+      if (e.type === 'request/header') {
         const c = e.data?.header?.config;
-        if (c?.model) routes.set(currentStep, { provider: c.provider || '?', model: c.model, requestTime: normalizeTimestamp(e.time) });
+        if (c?.model) {
+          lastRoute = { provider: c.provider || '?', model: c.model, requestTime: normalizeTimestamp(e.time) };
+          if (currentStep) routes.set(currentStep, lastRoute);
+        }
         continue;
       }
 
