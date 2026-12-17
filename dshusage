@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-VERSION="0.1.0"
+VERSION="0.1.1"
 
 DSH_HOME="${DSH_HOME:-$HOME/.dsh}"
 SESSIONS_DIR="${DSH_HOME}/sessions"
@@ -45,6 +45,7 @@ Options:
 Environment:
   DSH_HOME                  DSH home directory (default: ~/.dsh)
   DSHUSAGE_PRICING_FILE     Use a local LiteLLM pricing JSON instead of network/cache
+  International TokenHub provider: tencent-tokenhub-intl (USD tariff)
 TXT
 }
 
@@ -128,11 +129,11 @@ const LITELLM_URL = 'https://raw.githubusercontent.com/BerriAI/litellm/main/mode
 const CACHE_DIR = path.join(process.env.XDG_CACHE_HOME || path.join(os.homedir(), '.cache'), 'dshusage');
 const CACHE_FILE = path.join(CACHE_DIR, 'litellm-pricing.json');
 const CACHE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
-const FX_URL = 'https://api.frankfurter.app/latest?from=USD&to=CNY';
+const FX_URL = 'https://api.frankfurter.dev/v1/latest?base=USD&symbols=CNY';
 const FX_CACHE_FILE = path.join(CACHE_DIR, 'usd-cny.json');
 
 // DeepSeek V4 dynamic pricing effective 2026-08-17 00:00 Beijing time.
-// DeepSeek official is billed in USD; Tencent TokenHub is billed in CNY.
+// DeepSeek official and TokenHub international are billed in USD; domestic TokenHub in CNY.
 // Values below are per token (official tables are per 1M tokens).
 const DEEPSEEK_OFFICIAL_OFFPEAK_USD = {
   flash: { input: 0.22e-6, cacheRead: 0.007e-6, cacheWrite: 0, output: 0.66e-6 },
@@ -142,6 +143,8 @@ const TENCENT_TOKENHUB_OFFPEAK_CNY = {
   flash: { input: 1.5e-6, cacheRead: 0.05e-6, cacheWrite: 0, output: 4.5e-6 },
   pro:   { input: 4.5e-6, cacheRead: 0.15e-6, cacheWrite: 0, output: 13.5e-6 },
 };
+// International V4.1 Flash tariff, USD per token.
+const TENCENT_INTL_FLASH_OFFPEAK_USD = { input: 0.15e-6, cacheRead: 0.003e-6, cacheWrite: 0, output: 0.60e-6 };
 const DS_PEAK_TIMEZONE = 'Asia/Shanghai';
 const DS_DYNAMIC_EFFECTIVE_MS = Date.parse('2026-08-16T16:00:00Z');
 
@@ -311,7 +314,7 @@ async function loadUsdCnyRate() {
     if (Date.now() - st.mtimeMs < CACHE_MAX_AGE_MS) {
       const cached = JSON.parse(fs.readFileSync(FX_CACHE_FILE, 'utf8'));
       if (Number.isFinite(Number(cached.rate)) && Number(cached.rate) > 0) {
-        return { rate: Number(cached.rate), state: 'cache', warning: null };
+        return { rate: Number(cached.rate), state: 'cache', date: cached.date || null, warning: null };
       }
     }
   } catch {}
@@ -322,12 +325,12 @@ async function loadUsdCnyRate() {
     if (!Number.isFinite(rate) || rate <= 0) throw new Error('missing CNY rate');
     fs.mkdirSync(CACHE_DIR, { recursive: true });
     fs.writeFileSync(FX_CACHE_FILE, JSON.stringify({ rate, date: data.date || null, fetchedAt: new Date().toISOString() }));
-    return { rate, state: 'fresh', warning: null };
+    return { rate, state: 'fresh', date: data.date || null, warning: null };
   } catch (e) {
     try {
       const cached = JSON.parse(fs.readFileSync(FX_CACHE_FILE, 'utf8'));
       const rate = Number(cached.rate);
-      if (Number.isFinite(rate) && rate > 0) return { rate, state: 'stale-cache', warning: `FX refresh failed; using stale USD/CNY rate (${e.message})` };
+      if (Number.isFinite(rate) && rate > 0) return { rate, state: 'stale-cache', date: cached.date || null, warning: `FX refresh failed; using stale USD/CNY rate (${e.message})` };
     } catch {}
     return { rate: null, state: 'unavailable', warning: `USD/CNY rate unavailable (${e.message}); use --fx-rate RATE` };
   }
@@ -360,6 +363,7 @@ function canonicalDeepSeekV4(model) {
 
 function deepSeekProviderKind(provider) {
   const p = String(provider || '').toLowerCase();
+  if (/^tencent-tokenhub-(intl|international|sg|global)(-|$)/.test(p)) return 'tencent-tokenhub-intl';
   if (p === 'tencent-tokenhub' || p.startsWith('tencent-tokenhub-')) return 'tencent-tokenhub';
   if (p === 'deepseek-official' || p === 'deepseek') return 'deepseek-official';
   return null;
@@ -369,6 +373,12 @@ function isDeepSeekPeak(ms) {
   const p = dateParts(ms, DS_PEAK_TIMEZONE);
   const minute = Number(p.hour) * 60 + Number(p.minute);
   return (minute >= 9 * 60 && minute < 12 * 60) || (minute >= 14 * 60 && minute < 18 * 60);
+}
+
+function normalizedDisplayModel(model) {
+  const name = String(model || '');
+  if (/^deepseek\/deepseek-flash$/i.test(name)) return 'deepseek-flash';
+  return stripVersionSuffix(name).replace(/^(deepseek-v4(?:\.\d+)?-(?:flash|pro))-\d{4}$/i, '$1');
 }
 
 function stripVersionSuffix(model) {
@@ -412,6 +422,30 @@ function resolvePrice(pricingMap, sample) {
   const ds = canonicalDeepSeekV4(sample.model);
   const providerKind = deepSeekProviderKind(sample.provider);
   const billingTime = Number.isFinite(sample.pricingTime) ? sample.pricingTime : sample.time;
+
+  const model = String(sample.model || '').toLowerCase();
+  // Explicit international provider only; never silently reinterpret domestic bills.
+  if (providerKind === 'tencent-tokenhub-intl') {
+    const fixed = model === 'deepseek-v4.1-flash-1214';
+    const alias = model === 'deepseek/deepseek-flash';
+    // Conservative cutoff: current tariff confirmed in the conversation on Dec 17.
+    // Earlier fixed-version calls use the same estimated tariff from Dec 14;
+    // older alias calls and other versions remain unpriced rather than guessed.
+    if ((fixed || alias) && billingTime >= Date.parse('2026-12-13T16:00:00Z')) {
+      const weekday = new Intl.DateTimeFormat('en-US', { timeZone: DS_PEAK_TIMEZONE, weekday: 'short' }).format(new Date(billingTime));
+      const peak = !['Sat', 'Sun'].includes(weekday) && isDeepSeekPeak(billingTime);
+      const mult = peak ? 2 : 1;
+      const base = TENCENT_INTL_FLASH_OFFPEAK_USD;
+      return {
+        input: base.input * mult, cacheRead: base.cacheRead * mult,
+        cacheWrite: base.cacheWrite * mult, output: base.output * mult,
+        source: `tencent-tokenhub-intl-${peak ? 'peak' : 'offpeak'}`,
+        band: peak ? 'peak' : 'offpeak', currency: 'USD',
+        key: `${sample.provider}/${sample.model}`,
+      };
+    }
+    return null;
+  }
 
   if (ds && providerKind && billingTime >= DS_DYNAMIC_EFFECTIVE_MS) {
     const peak = isDeepSeekPeak(billingTime);
@@ -530,7 +564,7 @@ function sampleCost(sample, price) {
 
     const price = noCost ? null : resolvePrice(pricing.map, s);
     const cost = noCost ? null : sampleCost(s, price);
-    const normalizedModel = normalizeModels ? stripVersionSuffix(s.model) : s.model;
+    const normalizedModel = normalizeModels ? normalizedDisplayModel(s.model) : s.model;
     const key = normalizeModels ? normalizedModel : `${s.provider}\u0000${s.model}`;
     const a = agg.get(key) || {
       provider: normalizeModels ? null : s.provider, model: normalizedModel,
@@ -679,6 +713,8 @@ function sampleCost(sample, price) {
         currency: requestedCurrency,
         normalized: normalizeModels,
         fxRate: fx.rate,
+        fxRateDate: fx.date || null,
+        fxRateSource: fx.state,
         pricedCalls: totals.pricedCalls,
         unpricedCalls: totals.unpricedCalls,
         filesRead,
@@ -847,6 +883,7 @@ function sampleCost(sample, price) {
   ].join('  '));
 
   if (pricing.warning) console.error(`${language === 'zh' ? '警告' : 'warning'}: ${pricing.warning}`);
+  if (needsFx && fx.rate) console.log(paint(`USD/CNY: ${fx.rate} (${fx.date || fx.state})`, 'dim'));
   if (fx.warning) console.error(`${language === 'zh' ? '警告' : 'warning'}: ${fx.warning}`);
   if (!noCost && requestedCurrency !== 'native' && !fx.rate && Object.keys(totals.costs).some(c => c !== requestedCurrency)) console.error(`${language === 'zh' ? '警告: 无法统一换算货币，请使用 --fx-rate RATE' : 'warning: cannot normalize currencies; use --fx-rate RATE'}`);
   if (!noCost && totals.unpricedCalls) console.error(language === 'zh' ? `警告: ${totals.unpricedCalls} 次调用未匹配价格；费用后的 + 表示部分计费` : `warning: ${totals.unpricedCalls} call(s) have no matched price; COST marked with + is a partial total`);
