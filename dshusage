@@ -373,7 +373,7 @@ function canonicalDeepSeekV4(model) {
 }
 
 function deepSeekProviderKind(provider) {
-  const p = String(provider || '').toLowerCase();
+  const p = String(provider || '').trim().toLowerCase();
   if (/^tencent-tokenhub-(intl|international|sg|global)(-|$)/.test(p)) return 'tencent-tokenhub-intl';
   if (p === 'tencent-tokenhub' || p.startsWith('tencent-tokenhub-')) return 'tencent-tokenhub';
   if (p === 'deepseek-official' || p === 'deepseek') return 'deepseek-official';
@@ -399,7 +399,7 @@ function stripVersionSuffix(model) {
 }
 
 function providerAliases(provider) {
-  const p = String(provider || '').toLowerCase();
+  const p = String(provider || '').trim().toLowerCase();
   const a = [p];
   if (p === 'tencent-tokenhub' || p.startsWith('tencent-tokenhub-')) a.push('tencent');
   if (p === 'deepseek-official') a.push('deepseek');
@@ -432,18 +432,16 @@ function lookupLiteLLM(pricingMap, provider, model) {
 function resolvePrice(pricingMap, sample) {
   const ds = canonicalDeepSeekV4(sample.model);
   const providerKind = deepSeekProviderKind(sample.provider);
-  const billingTime = Number.isFinite(sample.pricingTime) ? sample.pricingTime : sample.time;
+  const billingTime = Number.isFinite(sample.pricingTime) && Math.abs(sample.time - sample.pricingTime) < 86400000 ? sample.pricingTime : sample.time;
 
-  const model = String(sample.model || '').toLowerCase();
+  const model = String(sample.model || '').trim().toLowerCase();
   // Legacy provider name is used for international 1214 in existing sessions.
   const legacyIntl1214 = providerKind === 'tencent-tokenhub' && model === 'deepseek-v4.1-flash-1214';
   if (providerKind === 'tencent-tokenhub-intl' || legacyIntl1214) {
     const fixed = model === 'deepseek-v4.1-flash-1214';
     const alias = model === 'deepseek/deepseek-flash';
-    // Conservative cutoff: current tariff confirmed in the conversation on Dec 17.
-    // Earlier fixed-version calls use the same estimated tariff from Dec 14;
-    // older alias calls and other versions remain unpriced rather than guessed.
-    if ((fixed || alias) && billingTime >= Date.parse('2026-12-13T16:00:00Z')) {
+    // Fixed 1214 model uses its configured tariff; alias retains date guard.
+    if (fixed || (alias && billingTime >= Date.parse('2026-12-13T16:00:00Z'))) {
       const weekday = new Intl.DateTimeFormat('en-US', { timeZone: DS_PEAK_TIMEZONE, weekday: 'short' }).format(new Date(billingTime));
       const peak = !['Sat', 'Sun'].includes(weekday) && isDeepSeekPeak(billingTime);
       const mult = peak ? 2 : 1;
